@@ -1,0 +1,6 @@
+{
+  "name": "Video Engine AI",
+  "description": "Professional dark cinematic AI video editing platform with multi-track timeline, real GPU/shader effects, color grading, audio studio, Media3 playback & export, Room offline projects, cloud sync, and Gemini AI studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
