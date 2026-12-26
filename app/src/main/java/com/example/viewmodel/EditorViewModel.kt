@@ -149,6 +149,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var playbackJob: Job? = null
     private var autosaveJob: Job? = null
     private var meterJob: Job? = null
+    private var hasLoadedInitialProject: Boolean = false
 
     init {
         viewModelScope.launch {
@@ -158,8 +159,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             projectRepo.seedStarterProjectsIfEmpty()
             _supportedCodecs.value = exportEngine.detectSupportedCodecs()
             projectRepo.allProjects.collect { list ->
-                if (list.isNotEmpty() && _activeProject.value.totalClipCount == 0) {
+                if (!hasLoadedInitialProject && list.isNotEmpty()) {
+                    hasLoadedInitialProject = true
                     _activeProject.value = list.first()
+                    _selectedClipId.value = list.first().tracks
+                        .firstOrNull { it.type == TrackType.VIDEO }?.clips?.firstOrNull()?.id
                 }
             }
         }
@@ -368,14 +372,61 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         showToast("Added \"$title\" to timeline")
     }
 
-    private fun addAssetToTimeline(asset: MediaAsset) {
+    fun addOverlaySample(drawableKey: String, title: String) {
+        val asset = MediaAsset(
+            title = title,
+            fallbackDrawable = drawableKey,
+            mimeType = "image/jpeg",
+            sourceTypeName = MediaSourceType.SAMPLE_ASSET.name,
+            durationMs = 4000L,
+            width = 1080,
+            height = 1080,
+            fps = _activeProject.value.fps,
+        )
+        addAssetToTimeline(asset, forcedTrackType = TrackType.OVERLAY)
+        showToast("Added PiP overlay \"$title\"")
+    }
+
+    fun addAudioBeatClip(title: String, bpm: Int, durationMs: Long = 12000L) {
+        val asset = MediaAsset(
+            title = "$title · $bpm BPM",
+            fallbackDrawable = "img_studio_hero",
+            mimeType = "audio/mpeg",
+            sourceTypeName = MediaSourceType.AUDIO.name,
+            durationMs = durationMs,
+            width = 0,
+            height = 0,
+            fps = _activeProject.value.fps,
+        )
+        addAssetToTimeline(asset, forcedTrackType = TrackType.AUDIO)
+        showToast("Added beat \"$title\" to A1")
+    }
+
+    private fun addAssetToTimeline(asset: MediaAsset, forcedTrackType: TrackType? = null) {
+        var added = false
+        val targetType = forcedTrackType ?: when (asset.sourceType) {
+            MediaSourceType.AUDIO -> TrackType.AUDIO
+            else -> TrackType.VIDEO
+        }
         mutateProject { project ->
-            val targetType = when (asset.sourceType) {
-                MediaSourceType.AUDIO -> TrackType.AUDIO
-                else -> TrackType.VIDEO
+            val hasUnlocked = project.tracks.any { it.type == targetType && !it.locked }
+            val workingTracks = if (hasUnlocked) {
+                project.tracks
+            } else {
+                val prefix = when (targetType) {
+                    TrackType.VIDEO -> "V"
+                    TrackType.OVERLAY -> "OV"
+                    TrackType.AUDIO -> "A"
+                    TrackType.TEXT -> "T"
+                    TrackType.EFFECT -> "FX"
+                }
+                project.tracks + TimelineTrack(
+                    typeName = targetType.name,
+                    label = "$prefix${project.tracks.count { it.type == targetType } + 1} ${targetType.label}",
+                )
             }
-            val updatedTracks = project.tracks.map { track ->
-                if (track.type == targetType && !track.locked) {
+            val updatedTracks = workingTracks.map { track ->
+                if (!added && track.type == targetType && !track.locked) {
                     val appendStart = track.clips.maxOfOrNull { it.startMs + it.effectiveDurationMs } ?: 0L
                     val newClip = TimelineClip(
                         assetId = asset.id,
@@ -383,13 +434,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         uriString = asset.uriString,
                         fallbackDrawable = asset.fallbackDrawable,
                         sourceTypeName = asset.sourceTypeName,
-                        startMs = appendStart,
+                        startMs = if (targetType == TrackType.OVERLAY) _playheadMs.value else appendStart,
                         durationMs = asset.durationMs,
                         trimStartMs = 0L,
                         trimEndMs = asset.durationMs,
+                        scale = if (targetType == TrackType.OVERLAY) 0.42f else 1f,
                     )
                     _selectedClipId.value = newClip.id
-                    track.copy(clips = track.clips + newClip)
+                    added = true
+                    track.copy(clips = (track.clips + newClip).sortedBy { it.startMs })
                 } else track
             }
             project.copy(assets = project.assets + asset, tracks = updatedTracks)
@@ -455,20 +508,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             p.copy(tracks = p.tracks.map { track ->
                 if (track.locked) return@map track
                 val newClips = mutableListOf<TimelineClip>()
-                for (clip in track.clips) {
+                for (clip in track.clips.sortedBy { it.startMs }) {
                     val clipEnd = clip.startMs + clip.effectiveDurationMs
                     if (playhead > clip.startMs + 350L && playhead < clipEnd - 350L) {
                         val splitOffsetSource = ((playhead - clip.startMs) * clip.speed).toLong()
                         val left = clip.copy(
                             trimEndMs = clip.trimStartMs + splitOffsetSource,
-                            durationMs = playhead - clip.startMs,
                         )
                         val right = clip.copy(
                             id = UUID.randomUUID().toString(),
                             title = "${clip.title} B",
                             startMs = playhead,
                             trimStartMs = clip.trimStartMs + splitOffsetSource,
-                            durationMs = clipEnd - playhead,
                         )
                         newClips.add(left)
                         newClips.add(right)
@@ -478,25 +529,93 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         newClips.add(clip)
                     }
                 }
-                track.copy(clips = newClips)
+                track.copy(clips = newClips.sortedBy { it.startMs })
             })
         }
         showToast(if (didSplit) "Split clip at playhead" else "Move playhead inside a clip to split")
+    }
+
+    fun moveSelectedClip(moveLeft: Boolean) {
+        val target = findSelectedClip() ?: return
+        var moved = false
+        mutateProject { p ->
+            p.copy(tracks = p.tracks.map { track ->
+                if (track.locked) return@map track
+                val sorted = track.clips.sortedBy { it.startMs }.toMutableList()
+                val idx = sorted.indexOfFirst { it.id == target.id }
+                if (idx == -1) return@map track
+                val swapIdx = if (moveLeft) idx - 1 else idx + 1
+                if (swapIdx !in sorted.indices) return@map track
+                val tmp = sorted[idx]
+                sorted[idx] = sorted[swapIdx]
+                sorted[swapIdx] = tmp
+                var cursor = 0L
+                val repacked = sorted.map { c ->
+                    val updated = c.copy(startMs = cursor)
+                    cursor += updated.effectiveDurationMs
+                    updated
+                }
+                moved = true
+                track.copy(clips = repacked)
+            })
+        }
+        showToast(if (moved) (if (moveLeft) "Moved clip earlier" else "Moved clip later") else "Clip is already at track edge")
+    }
+
+    fun mergeSelectedWithNext() {
+        val target = findSelectedClip() ?: return
+        var merged = false
+        mutateProject { p ->
+            p.copy(tracks = p.tracks.map { track ->
+                if (track.locked) return@map track
+                val sorted = track.clips.sortedBy { it.startMs }.toMutableList()
+                val idx = sorted.indexOfFirst { it.id == target.id }
+                if (idx == -1 || idx >= sorted.lastIndex) return@map track
+                val a = sorted[idx]
+                val b = sorted[idx + 1]
+                val combinedDur = a.effectiveDurationMs + b.effectiveDurationMs
+                val joined = a.copy(
+                    title = "${a.title.take(10)}+",
+                    durationMs = maxOf(a.durationMs + b.durationMs, combinedDur),
+                    trimEndMs = a.trimStartMs + (combinedDur * a.speed).toLong(),
+                )
+                sorted[idx] = joined
+                sorted.removeAt(idx + 1)
+                var cursor = 0L
+                val repacked = sorted.map { c ->
+                    val u = c.copy(startMs = cursor)
+                    cursor += u.effectiveDurationMs
+                    u
+                }
+                _selectedClipId.value = joined.id
+                merged = true
+                track.copy(clips = repacked)
+            })
+        }
+        showToast(if (merged) "Merged with next clip" else "Select a clip that has another clip after it")
     }
 
     fun duplicateSelectedClip() {
         val target = findSelectedClip() ?: return
         mutateProject { p ->
             p.copy(tracks = p.tracks.map { track ->
-                if (track.clips.none { it.id == target.id }) track
+                if (track.locked || track.clips.none { it.id == target.id }) track
                 else {
+                    val sorted = track.clips.sortedBy { it.startMs }.toMutableList()
+                    val idx = sorted.indexOfFirst { it.id == target.id }
                     val copy = target.copy(
                         id = UUID.randomUUID().toString(),
                         title = "${target.title} Copy",
-                        startMs = target.startMs + target.effectiveDurationMs,
                     )
+                    sorted.add((idx + 1).coerceAtMost(sorted.size), copy)
+                    var cursor = 0L
+                    val repacked = sorted.map { c ->
+                        val u = c.copy(startMs = cursor)
+                        cursor += u.effectiveDurationMs
+                        u
+                    }
                     _selectedClipId.value = copy.id
-                    track.copy(clips = track.clips + copy)
+                    track.copy(clips = repacked)
                 }
             })
         }
@@ -505,35 +624,66 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun deleteSelectedClip(ripple: Boolean = false) {
         val target = findSelectedClip() ?: return
+        var nextSelected: String? = null
         mutateProject { p ->
             p.copy(tracks = p.tracks.map { track ->
                 if (track.locked || track.clips.none { it.id == target.id }) track
                 else {
-                    val removedDur = target.effectiveDurationMs
-                    val remaining = track.clips.filterNot { it.id == target.id }.map { c ->
-                        if (ripple && c.startMs > target.startMs) c.copy(startMs = (c.startMs - removedDur).coerceAtLeast(0L))
-                        else c
-                    }
+                    val remainingRaw = track.clips.sortedBy { it.startMs }.filterNot { it.id == target.id }
+                    val remaining = if (ripple) {
+                        var cursor = 0L
+                        remainingRaw.map { c ->
+                            val u = c.copy(startMs = cursor)
+                            cursor += u.effectiveDurationMs
+                            u
+                        }
+                    } else remainingRaw
+                    nextSelected = remaining.firstOrNull()?.id
                     track.copy(clips = remaining)
                 }
             })
         }
-        _selectedClipId.value = null
+        _selectedClipId.value = nextSelected
         showToast(if (ripple) "Ripple deleted clip" else "Clip deleted")
+    }
+
+    fun removeClipById(clipId: String) {
+        mutateProject { p ->
+            p.copy(tracks = p.tracks.map { t ->
+                if (t.locked) t else t.copy(clips = t.clips.filterNot { it.id == clipId })
+            })
+        }
+        if (_selectedClipId.value == clipId) _selectedClipId.value = null
+        showToast("Removed clip")
+    }
+
+    fun updateClipVolumeById(clipId: String, volume: Float) {
+        mutateProject(recordUndo = false) { p ->
+            p.copy(tracks = p.tracks.map { t ->
+                t.copy(clips = t.clips.map { if (it.id == clipId) it.copy(volume = volume.coerceIn(0f, 1.5f)) else it })
+            })
+        }
     }
 
     fun trimSelectedClip(deltaStartMs: Long, deltaEndMs: Long) {
         updateSelectedClip { c ->
-            val newStart = (c.trimStartMs + deltaStartMs).coerceIn(0L, c.trimEndMs - 400L)
-            val newEnd = (c.trimEndMs + deltaEndMs).coerceIn(newStart + 400L, c.durationMs + 10000L)
+            val maxEnd = maxOf(c.durationMs, c.trimEndMs)
+            val newStart = (c.trimStartMs + deltaStartMs).coerceIn(0L, (c.trimEndMs - 400L).coerceAtLeast(0L))
+            val newEnd = (c.trimEndMs + deltaEndMs).coerceIn(newStart + 400L, maxEnd)
             c.copy(trimStartMs = newStart, trimEndMs = newEnd)
         }
     }
 
     fun setClipSpeed(speed: Float) = updateSelectedClip { it.copy(speed = speed.coerceIn(0.25f, 4f)) }
+    fun setClipVolume(volume: Float) = updateSelectedClip { it.copy(volume = volume.coerceIn(0f, 1.5f)) }
+    fun setClipFades(fadeInMs: Long, fadeOutMs: Long) = updateSelectedClip {
+        it.copy(fadeInMs = fadeInMs.coerceIn(0L, 3000L), fadeOutMs = fadeOutMs.coerceIn(0L, 3000L))
+    }
+    fun setClipKeyframeZoom(zoomEnd: Float) = updateSelectedClip { it.copy(keyframeZoomEnd = zoomEnd.coerceIn(1f, 1.6f)) }
     fun toggleClipReverse() = updateSelectedClip { it.copy(reversed = !it.reversed) }
     fun rotateClip90() = updateSelectedClip { it.copy(rotationDeg = (it.rotationDeg + 90f) % 360f) }
     fun toggleFlipH() = updateSelectedClip { it.copy(flipH = !it.flipH) }
+    fun toggleFlipV() = updateSelectedClip { it.copy(flipV = !it.flipV) }
     fun setClipOpacity(opacity: Float) = updateSelectedClip { it.copy(opacity = opacity.coerceIn(0.1f, 1f)) }
     fun setClipScale(scale: Float) = updateSelectedClip { it.copy(scale = scale.coerceIn(0.4f, 2.5f)) }
     fun setClipMask(mask: MaskShape) = updateSelectedClip { it.copy(maskShapeName = mask.name) }
@@ -558,9 +708,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         )
         mutateProject { p ->
             p.copy(tracks = p.tracks.map { t ->
-                if (t.type == TrackType.VIDEO) t.copy(clips = t.clips + freeze) else t
+                if (t.type == TrackType.VIDEO && !t.locked) {
+                    t.copy(clips = (t.clips + freeze).sortedBy { it.startMs })
+                } else t
             })
         }
+        _selectedClipId.value = freeze.id
         showToast("Inserted 2.0s freeze frame")
     }
 

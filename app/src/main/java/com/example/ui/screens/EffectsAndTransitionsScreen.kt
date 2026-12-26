@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -80,6 +81,9 @@ fun EffectsStudioScreen(
     BackHandler(onBack = onBack)
     var selectedCategory by remember { mutableStateOf(EffectCategory.VISUAL) }
     val presets = remember(selectedCategory) { EffectPreset.entries.filter { it.category == selectedCategory } }
+    val activePresetNames = remember(project.effects) {
+        project.effects.filter { it.enabled }.map { it.presetName }.toSet()
+    }
 
     Column(
         modifier = Modifier
@@ -107,9 +111,7 @@ fun EffectsStudioScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item {
-                AiSampleNoticeBanner()
-            }
+            item { AiSampleNoticeBanner() }
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     GradientPrimaryButton(
@@ -163,8 +165,10 @@ fun EffectsStudioScreen(
                 }
             }
             items(presets, key = { it.name }) { preset ->
+                val isActive = preset.name in activePresetNames
                 GlassCard(
                     modifier = Modifier.fillMaxWidth().testTag("fx_${preset.name.lowercase()}"),
+                    borderColor = if (isActive) NeonCyan else GlassBorder,
                     onClick = { onApplyEffect(preset, 0.65f) },
                     contentPadding = PaddingValues(14.dp),
                 ) {
@@ -179,11 +183,16 @@ fun EffectsStudioScreen(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(ElectricViolet.copy(alpha = 0.25f))
-                                .border(1.dp, ElectricViolet, RoundedCornerShape(8.dp))
+                                .background(if (isActive) NeonCyan.copy(alpha = 0.25f) else ElectricViolet.copy(alpha = 0.25f))
+                                .border(1.dp, if (isActive) NeonCyan else ElectricViolet, RoundedCornerShape(8.dp))
                                 .padding(horizontal = 10.dp, vertical = 5.dp),
                         ) {
-                            Text("Apply", style = MaterialTheme.typography.labelSmall, color = TextPrimary)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (isActive) {
+                                    Icon(Icons.Default.Check, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(12.dp))
+                                }
+                                Text(if (isActive) "Active" else "Apply", style = MaterialTheme.typography.labelSmall, color = TextPrimary)
+                            }
                         }
                     }
                 }
@@ -218,11 +227,13 @@ fun EffectsStudioScreen(
 
 @Composable
 fun TransitionsLibraryScreen(
+    project: VideoProject,
+    playheadMs: Long,
     onBack: () -> Unit,
     onApplyTransition: (TransitionType, Long) -> Unit,
 ) {
     BackHandler(onBack = onBack)
-    var durationMs by remember { mutableLongStateOf(500L) }
+    var durationMs by remember { mutableLongStateOf(550L) }
     var selected by remember { mutableStateOf(TransitionType.DISSOLVE) }
 
     Column(
@@ -232,7 +243,25 @@ fun TransitionsLibraryScreen(
             .navigationBarsPadding(),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        StudioTopBar(title = "Transitions Library", subtitle = "15 clip-in transitions", onBack = onBack)
+        StudioTopBar(
+            title = "Transitions Library",
+            subtitle = "Live preview: ${selected.label} · ${"%.2f".format(durationMs / 1000f)}s",
+            onBack = onBack,
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(186.dp)
+                .padding(vertical = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            StudioPreviewStage(
+                project = project,
+                playheadMs = playheadMs,
+                isPlaying = false,
+                forcedTransitionPreview = selected,
+            )
+        }
         LazyColumn(
             modifier = Modifier.widthIn(max = 760.dp).fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
@@ -246,6 +275,12 @@ fun TransitionsLibraryScreen(
                         onValueChange = { durationMs = it.toLong() },
                         valueRange = 150f..2000f,
                         colors = SliderDefaults.colors(thumbColor = NeonCyan, activeTrackColor = ElectricViolet),
+                    )
+                    GradientPrimaryButton(
+                        text = "Apply ${selected.label} to Clip",
+                        onClick = { onApplyTransition(selected, durationMs) },
+                        modifier = Modifier.fillMaxWidth(),
+                        testTag = "apply_transition_button",
                     )
                 }
             }

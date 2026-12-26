@@ -80,6 +80,7 @@ class VideoExportEngine(private val context: Context) {
         val videoClips = project.tracks
             .firstOrNull { it.type == TrackType.VIDEO }
             ?.clips
+            ?.sortedBy { it.startMs }
             ?.filter { it.uriString.isNotBlank() }
             .orEmpty()
 
@@ -100,20 +101,23 @@ class VideoExportEngine(private val context: Context) {
         }
 
         val effects = buildMedia3Effects(project)
-        val firstClip = videoClips.first()
-        val clipping = MediaItem.ClippingConfiguration.Builder()
-            .setStartPositionMs(firstClip.trimStartMs.coerceAtLeast(0L))
-            .setEndPositionMs(firstClip.trimEndMs.coerceAtLeast(firstClip.trimStartMs + 500L))
-            .build()
+        val editedItems = videoClips.map { clip ->
+            val clipping = MediaItem.ClippingConfiguration.Builder()
+                .setStartPositionMs(clip.trimStartMs.coerceAtLeast(0L))
+                .setEndPositionMs(clip.trimEndMs.coerceAtLeast(clip.trimStartMs + 500L))
+                .build()
+            val mediaItem = MediaItem.Builder()
+                .setUri(Uri.parse(clip.uriString))
+                .setClippingConfiguration(clipping)
+                .build()
+            EditedMediaItem.Builder(mediaItem)
+                .setRemoveAudio(project.tracks.firstOrNull { it.type == TrackType.AUDIO }?.muted == true || clip.volume <= 0.01f)
+                .setEffects(androidx.media3.transformer.Effects(emptyList(), effects))
+                .build()
+        }
 
-        val mediaItem = MediaItem.Builder()
-            .setUri(Uri.parse(firstClip.uriString))
-            .setClippingConfiguration(clipping)
-            .build()
-
-        val editedItem = EditedMediaItem.Builder(mediaItem)
-            .setEffects(androidx.media3.transformer.Effects(emptyList(), effects))
-            .build()
+        val sequence = androidx.media3.transformer.EditedMediaItemSequence.Builder(editedItems).build()
+        val composition = Composition.Builder(listOf(sequence)).build()
 
         val transformer = Transformer.Builder(context)
             .setVideoMimeType(project.exportSettings.codec.mimeType)
@@ -121,7 +125,7 @@ class VideoExportEngine(private val context: Context) {
                 override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                     stopPolling()
                     activeTransformer = null
-                    onProgress(1f, "Render complete")
+                    onProgress(1f, "Render complete (${editedItems.size} clip(s))")
                     onComplete(
                         ExportOutcome.VideoExported(
                             filePath = outputFile.absolutePath,
@@ -148,10 +152,10 @@ class VideoExportEngine(private val context: Context) {
             .build()
 
         activeTransformer = transformer
-        onProgress(0.02f, "Initializing Media3 ${project.exportSettings.codec.label} encoder...")
+        onProgress(0.02f, "Initializing Media3 ${project.exportSettings.codec.label} (${editedItems.size} clip(s))...")
 
         try {
-            transformer.start(editedItem, outputFile.absolutePath)
+            transformer.start(composition, outputFile.absolutePath)
             startPolling(transformer, onProgress)
         } catch (e: Exception) {
             activeTransformer = null
